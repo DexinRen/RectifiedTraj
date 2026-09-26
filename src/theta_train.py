@@ -23,6 +23,7 @@ from utils.evaluations.validation import reduce_point_error
 from utils.data_loader_standalone import DataLoader
 from utils.data_loader_standalone import build_online_eval_triplets
 from utils.data_loader_standalone import is_causal_mlp_model_type
+from utils.data_loader_standalone import build_hybrid_online_model_type_packet
 
 matplotlib.use('Agg')
 
@@ -104,9 +105,12 @@ def _normalize_data_hypothesis(raw, default: str = "RectifiedTraj") -> str:
         return "RectifiedTraj"
     if token in {
         "dr", "directreg", "direct_reg", "direct_regression",
-        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
     }:
         return "DirectReg"
+    if token in {
+        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
+    }:
+        return "ResidualReg"
     text = str(raw).strip() if raw is not None else ""
     return text if text else str(default)
 
@@ -123,33 +127,63 @@ def _normalize_prediction_mode(raw, default: str = "offline") -> str:
     )
 
 
-def _validate_causal_mlp_contract(config: dict) -> None:
-    """Validate the existing data contract selected by causal_mlp.
-
-    Args:
-        config: Training configuration with model and data contracts.
-
-    Returns:
-        None.
-
-    Raises:
-        KeyError: If causal_mlp omits an existing required contract field.
-        ValueError: If causal_mlp is not configured for online DirectReg data.
+def _validate_model_data_contract(config: dict) -> dict:
     """
-    if not is_causal_mlp_model_type(config["model_type"]):
-        return
+    Purpose:
+        Validate architecture, prediction-mode, and hypothesis combinations.
+    Parameters:
+        config (dict), explicit training configuration containing model_type,
+            data_hypothesis, and prediction_mode.
+    Return Dict:
+        "error_code" (int): 0 after successful validation.
+        "data_hypothesis" (str): canonical configured hypothesis.
+        "prediction_mode" (str): canonical configured prediction mode.
+    Usage:
+        New-training, resume, and initializer paths call this function before
+        constructing data or model state.
+    TODO:
+        1) Validate required contract fields.
+        2) Validate the time-free hybrid ResidualReg ablation contract.
+        3) Validate the causal DirectReg MLP contract.
+        4) Return the validated contract packet.
+    """
 
-    required_keys = ("data_hypothesis", "prediction_mode")
+    # 1. Validate Required Contract Fields
+    required_keys = ("model_type", "data_hypothesis", "prediction_mode")
     missing_keys = [key for key in required_keys if key not in config]
     if missing_keys:
-        raise KeyError(f"causal_mlp config is missing required fields: {missing_keys}.")
+        raise KeyError(f"Model config is missing required contract fields: {missing_keys}.")
 
     data_hypothesis = _normalize_data_hypothesis(config["data_hypothesis"])
     prediction_mode = _normalize_prediction_mode(config["prediction_mode"])
-    if data_hypothesis != "DirectReg":
-        raise ValueError("model_type=causal_mlp requires data_hypothesis=DirectReg.")
-    if prediction_mode != "online":
-        raise ValueError("model_type=causal_mlp requires prediction_mode=online.")
+
+    # 2. Validate Hybrid ResidualReg Ablation Contract
+    if data_hypothesis == "ResidualReg":
+        if "use_time_conditioning" not in config:
+            raise KeyError("ResidualReg config requires use_time_conditioning=false.")
+        if bool(config["use_time_conditioning"]):
+            raise ValueError("ResidualReg hybrid must disable time conditioning.")
+        model_type_packet = build_hybrid_online_model_type_packet(config["model_type"])
+        if not model_type_packet["is_hybrid_online"]:
+            raise ValueError(
+                "data_hypothesis=ResidualReg requires model_type=hybrid_online."
+            )
+        if prediction_mode != "online":
+            raise ValueError("data_hypothesis=ResidualReg requires prediction_mode=online.")
+
+    # 3. Validate Causal DirectReg MLP Contract
+    if is_causal_mlp_model_type(config["model_type"]):
+        if data_hypothesis != "DirectReg":
+            raise ValueError("model_type=causal_mlp requires data_hypothesis=DirectReg.")
+        if prediction_mode != "online":
+            raise ValueError("model_type=causal_mlp requires prediction_mode=online.")
+
+    # 4. Return Validated Contract Packet
+    return {
+        "error_code": 0,
+        "data_hypothesis": data_hypothesis,
+        "prediction_mode": prediction_mode,
+    }
 
 
 def _resolve_model_root_dir(config: dict) -> Path:
@@ -173,6 +207,7 @@ def _resolve_model_root_dir(config: dict) -> Path:
     if base.name.lower() in {
         "rectifiedtraj",
         "directreg",
+        "residualreg",
         "rectifiedtraj_no_chunk",
     }:
         return base
@@ -386,7 +421,7 @@ def config_solver(runtime):
         data_hypothesis = _normalize_data_hypothesis(
             config.get("data_hypothesis", config.get("data_hypothetis", "RectifiedTraj"))
         )
-        _validate_causal_mlp_contract(config)
+        _validate_model_data_contract(config)
         config["data_hypothesis"] = data_hypothesis
         _resolve_input_coord_dim(config)
         runtime["data_hypothesis"] = data_hypothesis
@@ -430,7 +465,7 @@ def config_solver(runtime):
         data_hypothesis = _normalize_data_hypothesis(
             config.get("data_hypothesis", config.get("data_hypothetis", "RectifiedTraj"))
         )
-        _validate_causal_mlp_contract(config)
+        _validate_model_data_contract(config)
         config["data_hypothesis"] = data_hypothesis
         _resolve_input_coord_dim(config)
         runtime["data_hypothesis"] = data_hypothesis
@@ -575,7 +610,7 @@ def training_initializer(runtime):
     
     config = runtime["config"]
     device = runtime["device"]
-    _validate_causal_mlp_contract(config)
+    _validate_model_data_contract(config)
     
     # ================================================================
     # Block 1: Build model (ALWAYS - for both new and resume)
@@ -767,7 +802,11 @@ def train_step(runtime, batch):
     X_t_input = _build_model_input(runtime, X_t)
 
     # Forward
-    y_pred = model(X_t_input, t)
+    data_hypothesis = _normalize_data_hypothesis(runtime["config"]["data_hypothesis"])
+    if data_hypothesis == "ResidualReg":
+        y_pred = model(X_t_input)
+    else:
+        y_pred = model(X_t_input, t)
 
     # Loss (torch API)
     if is_causal_mlp_model_type(runtime["config"]["model_type"]):
@@ -1496,9 +1535,11 @@ def _resolve_existing_model_dir(model_name: str, model_root: str | None = None) 
     roots = [
         Path("./bin/model/RectifiedTraj_online"),
         Path("./bin/model/DirectReg_online"),
+        Path("./bin/model/ResidualReg_online"),
         Path("./bin/model/RectifiedTraj"),
         Path("./bin/model/RectifiedTraj_no_chunk"),
         Path("./bin/model/DirectReg"),
+        Path("./bin/model/ResidualReg"),
         Path("./bin/model"),
     ]
     for root in roots:

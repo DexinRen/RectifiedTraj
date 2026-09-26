@@ -574,14 +574,17 @@ class thetaHybridOnline(nn.Module):
                  K=256, coord_dim=2, input_coord_dim=None, hidden=384,
                  cnn_layers=4, transf_layers=8,
                  nhead=8, noise_dim=128,
-                 kernel_size=7, dropout=0.1):
+                 kernel_size=7, dropout=0.1,
+                 use_time_conditioning=True):
         super().__init__()
         self.K = K
         self.kernel_size = kernel_size
         self.input_coord_dim = coord_dim if input_coord_dim is None else int(input_coord_dim)
+        self.use_time_conditioning = bool(use_time_conditioning)
 
-        self.noise_embed = SinusoidalNoiseEmbedding(noise_dim)
-        self.noise_proj = nn.Linear(noise_dim, hidden)
+        if self.use_time_conditioning:
+            self.noise_embed = SinusoidalNoiseEmbedding(noise_dim)
+            self.noise_proj = nn.Linear(noise_dim, hidden)
 
         # Causal CNN front-end
         self.input_proj = nn.Conv1d(self.input_coord_dim, hidden, kernel_size=1)
@@ -631,15 +634,23 @@ class thetaHybridOnline(nn.Module):
             diagonal=1,
         )
 
-    def forward(self, X_t, t):
+    def forward(self, X_t, t=None):
         B, K, C = X_t.shape
 
-        t_emb = embed_noise(t, self.noise_embed, self.noise_proj)  # (B,hidden)
+        if self.use_time_conditioning:
+            if t is None:
+                raise ValueError("Time-conditioned hybrid requires t input.")
+            t_emb = embed_noise(t, self.noise_embed, self.noise_proj)  # (B,hidden)
+        else:
+            if t is not None:
+                raise ValueError("Time-free ResidualReg hybrid does not accept t input.")
+            t_emb = None
 
         # Causal CNN stage
         x = X_t.transpose(1, 2)
         x = self.input_proj(x)
-        x = x + t_emb[:, :, None]
+        if t_emb is not None:
+            x = x + t_emb[:, :, None]
 
         for norm, conv1, act, drop1, conv2, drop2 in self.cnn_blocks:
             residual = x
@@ -656,7 +667,8 @@ class thetaHybridOnline(nn.Module):
         x = torch.cat([x, X_t], dim=-1)
         x = self.pre_transformer_proj(x)
         x = x + self.pos_embed[:, :K, :]
-        x = x + t_emb.unsqueeze(1)
+        if t_emb is not None:
+            x = x + t_emb.unsqueeze(1)
         attn_mask = self._causal_attn_mask(K, x.device)
         x = self.transformer(x, mask=attn_mask)
 
@@ -871,6 +883,14 @@ def build_theta_model(runtime) -> nn.Module:
         )
 
     elif mt in ["hybrid_online", "online_hybrid", "causal_hybrid"]:
+        data_hypothesis = str(cfg.get("data_hypothesis", "RectifiedTraj")).strip()
+        use_time_conditioning = True
+        if data_hypothesis == "ResidualReg":
+            if "use_time_conditioning" not in cfg:
+                raise KeyError("ResidualReg config requires use_time_conditioning=false.")
+            use_time_conditioning = bool(cfg["use_time_conditioning"])
+            if use_time_conditioning:
+                raise ValueError("ResidualReg hybrid must disable time conditioning.")
         return thetaHybridOnline(
             K=K,
             coord_dim=coord_dim,
@@ -882,6 +902,7 @@ def build_theta_model(runtime) -> nn.Module:
             noise_dim=noise_dim,
             kernel_size=kernel_size,
             dropout=dropout,
+            use_time_conditioning=use_time_conditioning,
         )
 
     elif mt in ["hybrid_alt", "online_hybrid_alt", "causal_hybrid_alt"]:

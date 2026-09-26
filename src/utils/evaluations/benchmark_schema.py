@@ -105,24 +105,27 @@ def normalize_data_hypothesis(raw, default: str = "RectifiedTraj") -> str:
         return "RectifiedTraj"
     if token in {
         "directreg", "direct_reg", "direct_regression", "dr",
-        "residualreg", "residual_reg", "residual_regression", "residual", "rr",
     }:
         return "DirectReg"
+    if token in {
+        "residualreg", "residual_reg", "residual_regression", "residual", "rr",
+    }:
+        return "ResidualReg"
     if token in {"diffusion", "ddpm", "diffusion_baseline"}:
         return "Diffusion"
     raise ValueError(
         f"Unsupported data_hypothesis={raw!r}. "
-        "Recognized values: RectifiedTraj, DirectReg, Diffusion."
+        "Recognized values: RectifiedTraj, DirectReg, ResidualReg, Diffusion."
     )
 
 
 def validate_supported_data_hypothesis(data_hypothesis: str, *, context: str) -> None:
     """Reject unsupported learned-model family tokens."""
-    if data_hypothesis in {"RectifiedTraj", "DirectReg", "Diffusion"}:
+    if data_hypothesis in {"RectifiedTraj", "DirectReg", "ResidualReg", "Diffusion"}:
         return
     raise ValueError(
         f"{context} has unsupported data_hypothesis={data_hypothesis!r}. "
-        "Supported values: RectifiedTraj, DirectReg, Diffusion."
+        "Supported values: RectifiedTraj, DirectReg, ResidualReg, Diffusion."
     )
 
 
@@ -139,9 +142,8 @@ def validate_model_root_matches_hypothesis(
         "rectifiedtraj_online": "RectifiedTraj",
         "directreg": "DirectReg",
         "directreg_online": "DirectReg",
-        # Legacy folder names still identify DirectReg checkpoints.
-        "residualreg": "DirectReg",
-        "residualreg_online": "DirectReg",
+        "residualreg": "ResidualReg",
+        "residualreg_online": "ResidualReg",
         "diffusion": "Diffusion",
         "diffusion_online": "Diffusion",
     }
@@ -155,7 +157,10 @@ def validate_model_root_matches_hypothesis(
 
 def default_model_root_for_hypothesis(data_hypothesis: str) -> str:
     """Return the canonical model root for one learned-model family."""
-    return str(Path("./bin/model") / normalize_data_hypothesis(data_hypothesis))
+    hypothesis = normalize_data_hypothesis(data_hypothesis)
+    if hypothesis == "ResidualReg":
+        return str(Path("./bin/model/ResidualReg_online"))
+    return str(Path("./bin/model") / hypothesis)
 
 
 def normalize_model_root_with_hypothesis(model_root_value, data_hypothesis: str) -> str:
@@ -166,6 +171,8 @@ def normalize_model_root_with_hypothesis(model_root_value, data_hypothesis: str)
     base = Path(model_root_text)
     hypothesis = normalize_data_hypothesis(data_hypothesis)
     if base.as_posix().rstrip("/") in {"./bin/model", "bin/model"}:
+        if hypothesis == "ResidualReg":
+            return str(base / "ResidualReg_online")
         return str(base / hypothesis)
     return str(base)
 
@@ -719,7 +726,10 @@ def normalize_job_schema(raw_job: dict) -> dict:
         hypothesis_block = raw_job.get(block_name)
         if not isinstance(hypothesis_block, dict):
             continue
-        default_group = model_groups[0] if model_groups else None
+        default_group = dict(model_groups[0]) if model_groups else {}
+        default_group["data_hypothesis"] = (
+            "DirectReg" if block_name == "directreg" else "ResidualReg"
+        )
         model_groups.append(
             normalize_model_group_schema_entry(
                 hypothesis_block,

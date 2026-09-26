@@ -5,6 +5,7 @@ import numpy as np
 from pathlib import Path
 from pymap3d import geodetic2enu, enu2geodetic
 from safetensors.torch import load_file as load_safetensors
+from utils.data_loader_standalone import build_hybrid_online_model_type_packet
 
 _DEFAULT_DEVICE = str(os.getenv("RECTIFIEDTRAJ_DEVICE", "cuda")).strip().lower()
 if _DEFAULT_DEVICE.startswith("cpu"):
@@ -29,9 +30,12 @@ def _normalize_data_hypothesis(raw, default: str = "RectifiedTraj") -> str:
         return "RectifiedTraj"
     if token in {
         "dr", "directreg", "direct_reg", "direct_regression",
-        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
     }:
         return "DirectReg"
+    if token in {
+        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
+    }:
+        return "ResidualReg"
     text = str(raw).strip() if raw is not None else ""
     return text if text else str(default)
 
@@ -210,6 +214,7 @@ class EncoderDecoder:
         self.data_hypothesis = _normalize_data_hypothesis(
             cfg.get("data_hypothesis", cfg.get("data_hypothetis", "RectifiedTraj"))
         )
+        self.is_residual_reg = self.data_hypothesis == "ResidualReg"
         self.input_coord_dim = int(cfg.get("input_coord_dim", cfg.get("coord_dim", 2)))
         if self.is_causal_mlp:
             if self.data_hypothesis != "DirectReg":
@@ -222,6 +227,21 @@ class EncoderDecoder:
             self.causal_batch_size = int(cfg["batch_size"])
             if self.causal_batch_size <= 0:
                 raise ValueError("causal_mlp config batch_size must be greater than zero.")
+        if self.is_residual_reg:
+            prediction_mode = str(cfg["prediction_mode"]).strip().lower()
+            if prediction_mode != "online":
+                raise ValueError("data_hypothesis=ResidualReg requires prediction_mode=online.")
+            if "use_time_conditioning" not in cfg:
+                raise KeyError("ResidualReg config requires use_time_conditioning=false.")
+            if bool(cfg["use_time_conditioning"]):
+                raise ValueError("ResidualReg hybrid must disable time conditioning.")
+            model_type_packet = build_hybrid_online_model_type_packet(self.model_type)
+            if not model_type_packet["is_hybrid_online"]:
+                raise ValueError(
+                    "data_hypothesis=ResidualReg requires model_type=hybrid_online."
+                )
+            if self.input_coord_dim != 3:
+                raise ValueError("ResidualReg hybrid_online requires input_coord_dim=3.")
 
         # ============================================================
         # 1. Extract buckle configuration (BYTE LEVEL)
@@ -454,6 +474,40 @@ class EncoderDecoder:
         Xt_input = self._build_model_input(Xt, pad_count=pad_count, pad_mask=pad_mask)
         return pred_chunk(self.model, Xt_input, t)
 
+    @torch.no_grad()
+    def _pred_residual_chunk(
+        self,
+        Xt: torch.Tensor,
+        pad_count: int = 0,
+        pad_mask=None,
+    ) -> torch.Tensor:
+        """
+        Purpose:
+            Predict a time-free residual sequence from one noisy ENU chunk.
+        Parameters:
+            Xt (torch.Tensor), shape (K, 2), locally referenced noisy points.
+            pad_count (int), nonnegative count of leading artificial points.
+            pad_mask (array-like | None), optional length-K artificial-point mask.
+        Return Dict:
+            torch.Tensor: shape (K, 2), predicted X0-minus-X1 residuals.
+        Usage:
+            ResidualReg denoise methods call this path so the model never
+            receives a time tensor.
+        TODO:
+            1) Build the coordinate and padding-channel input.
+            2) Add a batch dimension and run time-free inference.
+            3) Remove the batch dimension and return the residual.
+        """
+
+        # 1. Build Model Input
+        Xt_input = self._build_model_input(Xt, pad_count=pad_count, pad_mask=pad_mask)
+
+        # 2. Run Time-Free Inference
+        residual_batch = self.model(Xt_input.unsqueeze(0))
+
+        # 3. Return Residual Sequence
+        return residual_batch.squeeze(0)
+
     # ========================================================
     # Public: denoise a single chunk (GPS, shape (K,2))
     # ========================================================
@@ -481,6 +535,15 @@ class EncoderDecoder:
             x0_pred = self._pred_chunk(Xt, t, pad_count=pad_count, pad_mask=pad_mask)
             t_next = torch.tensor(0.0, device=Xt.device)
             return x0_pred, t_next, x0_pred
+        if self.data_hypothesis == "ResidualReg":
+            residual_pred = self._pred_residual_chunk(
+                Xt,
+                pad_count=pad_count,
+                pad_mask=pad_mask,
+            )
+            x0_pred = Xt + residual_pred
+            t_next = torch.tensor(0.0, device=Xt.device)
+            return x0_pred, t_next, residual_pred
 
         v_pred = self._pred_chunk(Xt, t, pad_count=pad_count, pad_mask=pad_mask)   # (K,2)
         Xt_next = Xt - self.t_delta * v_pred
@@ -509,6 +572,14 @@ class EncoderDecoder:
         if self.data_hypothesis == "DirectReg":
             t = torch.tensor(1.0, device=DEVICE)
             x0_pred = self._pred_chunk(Xt, t, pad_count=pad_count, pad_mask=pad_mask)
+            return x0_pred.detach().cpu().numpy()
+        if self.data_hypothesis == "ResidualReg":
+            residual_pred = self._pred_residual_chunk(
+                Xt,
+                pad_count=pad_count,
+                pad_mask=pad_mask,
+            )
+            x0_pred = Xt + residual_pred
             return x0_pred.detach().cpu().numpy()
 
         t  = torch.tensor(1.0, device=DEVICE)

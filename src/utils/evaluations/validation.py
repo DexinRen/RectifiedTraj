@@ -160,9 +160,12 @@ def _normalize_data_hypothesis(raw: object, default: str = "RectifiedTraj") -> s
         return "RectifiedTraj"
     if token in {
         "dr", "directreg", "direct_reg", "direct_regression",
-        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
     }:
         return "DirectReg"
+    if token in {
+        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
+    }:
+        return "ResidualReg"
     text = str(raw).strip() if raw is not None else ""
     return text if text else str(default)
 
@@ -176,6 +179,49 @@ def _normalize_prediction_mode(raw: object, default: str = "offline") -> str:
         return "online"
     text = str(raw).strip() if raw is not None else ""
     return text if text else str(default)
+
+
+def _build_model_prediction_packet(
+    model: torch.nn.Module,
+    model_input: torch.Tensor,
+    time_input: torch.Tensor,
+    data_hypothesis: str,
+) -> dict:
+    """
+    Purpose:
+        Run one learned-model forward pass with the correct input contract.
+    Parameters:
+        model (torch.nn.Module), initialized learned denoising model.
+        model_input (torch.Tensor), shape (B, K, C), prepared model input.
+        time_input (torch.Tensor), shape (B, 1), required by time-conditioned
+            models and deliberately ignored for ResidualReg.
+        data_hypothesis (str), canonical or aliased learned-model family.
+    Return Dict:
+        "error_code" (int): 0 after successful inference.
+        "prediction" (torch.Tensor): model output tensor.
+    Usage:
+        Validation and checkpoint-audit paths use this helper to prevent time
+        tensors from entering the ResidualReg model.
+    TODO:
+        1) Normalize the data hypothesis.
+        2) Run time-free or time-conditioned inference.
+        3) Return the named prediction packet.
+    """
+
+    # 1. Normalize Data Hypothesis
+    normalized_hypothesis = _normalize_data_hypothesis(data_hypothesis)
+
+    # 2. Run Contract-Specific Inference
+    if normalized_hypothesis == "ResidualReg":
+        prediction = model(model_input)
+    else:
+        prediction = model(model_input, time_input)
+
+    # 3. Return Prediction Packet
+    return {
+        "error_code": 0,
+        "prediction": prediction,
+    }
 
 
 def _iter_train_triplet_batches(
@@ -263,7 +309,10 @@ def large_scale_eval(
     model_type: str = "",
 ):
     prediction_mode = _normalize_prediction_mode(prediction_mode)
+    normalized_hypothesis = _normalize_data_hypothesis(data_hypothesis)
     newest_residual_target = is_causal_mlp_model_type(model_type)
+    if normalized_hypothesis == "ResidualReg" and prediction_mode != "online":
+        raise ValueError("data_hypothesis=ResidualReg requires prediction_mode=online.")
 
     if prediction_mode == "online":
         n_groups = max(1, (int(K) + 7) // 8)
@@ -286,7 +335,13 @@ def large_scale_eval(
                 model_type=model_type,
             )
 
-            pred = model(x_input_all, t_all)
+            prediction_packet = _build_model_prediction_packet(
+                model,
+                x_input_all,
+                t_all,
+                normalized_hypothesis,
+            )
+            pred = prediction_packet["prediction"]
             metrics = reduce_online_prediction(
                 pred,
                 y_true_all,
@@ -339,13 +394,12 @@ def large_scale_eval(
     # ------------------------------------------------------------
     # Build evaluation tensors by hypothesis.
     # ------------------------------------------------------------
-    normalized_hypothesis = _normalize_data_hypothesis(data_hypothesis)
-    if normalized_hypothesis == "DirectReg":
+    if normalized_hypothesis in {"DirectReg", "ResidualReg"}:
         t_view = t.reshape(-1, 1, 1).to(dtype=x_t.dtype)
         x0 = x_t[:, :, :2] - v[:, :, :2] * t_view
         x1 = x_t[:, :, :2] + v[:, :, :2] * (1.0 - t_view)
         x_input_all = x1
-        y_true_all = x0
+        y_true_all = -v[:, :, :2] if normalized_hypothesis == "ResidualReg" else x0
         t_all = torch.ones((t.shape[0], 1), dtype=t.dtype, device=t.device)
     else:
         x_input_all = x_t[:, :, :2]
@@ -366,7 +420,13 @@ def large_scale_eval(
         yb = y_true_all[i : i + batch_size]
         tb = t_all[i : i + batch_size]
 
-        pred = model(xb, tb)
+        prediction_packet = _build_model_prediction_packet(
+            model,
+            xb,
+            tb,
+            normalized_hypothesis,
+        )
+        pred = prediction_packet["prediction"]
 
         diff = pred - yb
         l2 = torch.sqrt((diff ** 2).sum(dim=-1))  # (batch, K)
@@ -661,6 +721,14 @@ def load_model_from_config(base: Path, device: torch.device) -> torch.nn.Module:
         )
 
     elif model_type in ["hybrid_online", "online_hybrid", "causal_hybrid"]:
+        data_hypothesis = _normalize_data_hypothesis(cfg["data_hypothesis"])
+        use_time_conditioning = True
+        if data_hypothesis == "ResidualReg":
+            if "use_time_conditioning" not in cfg:
+                raise KeyError("ResidualReg config requires use_time_conditioning=false.")
+            use_time_conditioning = bool(cfg["use_time_conditioning"])
+            if use_time_conditioning:
+                raise ValueError("ResidualReg hybrid must disable time conditioning.")
         model = thetaHybridOnline(
             K=cfg["K"],
             coord_dim=cfg["coord_dim"],
@@ -672,6 +740,7 @@ def load_model_from_config(base: Path, device: torch.device) -> torch.nn.Module:
             dropout=cfg["dropout"],
             noise_dim=cfg["noise_dim"],
             kernel_size=cfg["kernel_size"],
+            use_time_conditioning=use_time_conditioning,
         )
 
     elif model_type in ["hybrid_alt", "online_hybrid_alt", "causal_hybrid_alt"]:
@@ -1004,6 +1073,9 @@ class ValManager(EvaluationManager):
         DirectReg:
           input=(X1, t=1), target=X0.
 
+        ResidualReg:
+          input=(X1, t=1), target=X0-minus-X1.
+
         causal_mlp:
           input=(causal X1 window, t=1), target=newest X0-minus-X1.
         """
@@ -1026,6 +1098,8 @@ class ValManager(EvaluationManager):
             runtime["config"].get("prediction_mode", "offline")
         )
         model_type = runtime["config"]["model_type"]
+        if data_hypothesis == "ResidualReg" and prediction_mode != "online":
+            raise ValueError("data_hypothesis=ResidualReg requires prediction_mode=online.")
         if prediction_mode == "online":
             batch_size = runtime["config"]["batch_size"]
             errors = []
@@ -1046,7 +1120,13 @@ class ValManager(EvaluationManager):
                     tb = t_all[i : i + batch_size]
                     mb = valid_mask_all[i : i + batch_size]
 
-                    y_pred = model(xb, tb)
+                    prediction_packet = _build_model_prediction_packet(
+                        model,
+                        xb,
+                        tb,
+                        data_hypothesis,
+                    )
+                    y_pred = prediction_packet["prediction"]
                     metrics = reduce_online_prediction(y_pred, yb, mb, model_type)
 
                     errors.append(metrics["sample_error"].cpu())
@@ -1069,7 +1149,13 @@ class ValManager(EvaluationManager):
                         model_type=model_type,
                     )
 
-                    y_pred = model(xb, tb)
+                    prediction_packet = _build_model_prediction_packet(
+                        model,
+                        xb,
+                        tb,
+                        data_hypothesis,
+                    )
+                    y_pred = prediction_packet["prediction"]
                     metrics = reduce_online_prediction(y_pred, yb, mb, model_type)
 
                     errors.append(metrics["sample_error"].cpu())
@@ -1105,12 +1191,16 @@ class ValManager(EvaluationManager):
             # ------------------------------------------------------------
             # Build evaluation tensors according to active hypothesis.
             # ------------------------------------------------------------
-            if data_hypothesis == "DirectReg":
+            if data_hypothesis in {"DirectReg", "ResidualReg"}:
                 t_view = t.reshape(-1, 1, 1).to(dtype=x_t.dtype)
                 x0 = x_t[:, :, :2] - v_true[:, :, :2] * t_view
                 x1 = x_t[:, :, :2] + v_true[:, :, :2] * (1.0 - t_view)
                 x_input_all = x1
-                y_true_all = x0
+                y_true_all = (
+                    -v_true[:, :, :2]
+                    if data_hypothesis == "ResidualReg"
+                    else x0
+                )
                 t_all = torch.ones((t.shape[0], 1), dtype=t.dtype, device=t.device)
             else:
                 x_input_all = x_t[:, :, :2]
@@ -1129,7 +1219,13 @@ class ValManager(EvaluationManager):
             yb = y_true_all[i : i + batch_size]
             tb = t_all[i : i + batch_size]
 
-            y_pred = model(xb, tb)
+            prediction_packet = _build_model_prediction_packet(
+                model,
+                xb,
+                tb,
+                data_hypothesis,
+            )
+            y_pred = prediction_packet["prediction"]
             diff = y_pred - yb
             l2 = torch.sqrt((diff ** 2).sum(dim=2) + 1e-8)
             tail_l2 = torch.sqrt((diff[:, -1, :] ** 2).sum(dim=1) + 1e-8)

@@ -317,7 +317,7 @@ def _model_display_label(row: dict[str, str]) -> str:
     tag_prefix_map = {
         "RectifiedTraj": "RT",
         "DirectReg": "DR",
-        "ResidualReg": "DR",
+        "ResidualReg": "RR",
         "Diffusion": "Diff.",
     }
     arch_map = {

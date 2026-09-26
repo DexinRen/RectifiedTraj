@@ -33,9 +33,12 @@ def _normalize_data_hypothesis(raw: object, default: str = "RectifiedTraj") -> s
         return "RectifiedTraj"
     if token in {
         "dr", "directreg", "direct_reg", "direct_regression",
-        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
     }:
         return "DirectReg"
+    if token in {
+        "rr", "residualreg", "residual_reg", "residual", "residual_regression",
+    }:
+        return "ResidualReg"
     text = str(raw).strip() if raw is not None else ""
     return text if text else str(default)
 
@@ -54,6 +57,37 @@ def _normalize_prediction_mode(raw: object, default: str = "offline") -> str:
 def is_causal_mlp_model_type(raw: object) -> bool:
     """Return whether a model-type token selects the causal DirectReg MLP."""
     return str(raw).strip().lower() == "causal_mlp"
+
+
+def build_hybrid_online_model_type_packet(raw: object) -> dict:
+    """
+    Purpose:
+        Identify the supported causal hybrid architecture aliases.
+    Parameters:
+        raw (object), explicit model-type token from configuration.
+    Return Dict:
+        "error_code" (int): 0 after token classification.
+        "is_hybrid_online" (bool): whether raw selects thetaHybridOnline.
+    Usage:
+        ResidualReg contract validation uses this helper to reject architecture
+        substitutions that would invalidate the ablation.
+    TODO:
+        1) Normalize the explicit model-type token.
+        2) Return whether the token selects the causal hybrid model.
+    """
+
+    # 1. Normalize Explicit Model-Type Token
+    token = str(raw).strip().lower()
+
+    # 2. Identify Causal Hybrid Architecture
+    return {
+        "error_code": 0,
+        "is_hybrid_online": token in {
+            "hybrid_online",
+            "online_hybrid",
+            "causal_hybrid",
+        },
+    }
 
 
 def _build_online_window_tensors(
@@ -108,29 +142,75 @@ def _build_online_window_tensors(
     return x_input, target, t_raw, valid_mask
 
 
-def _build_online_base_tensors(
+def _build_online_base_tensor_packet(
     x_t_raw: torch.Tensor,
     v_raw: torch.Tensor,
     t_raw: torch.Tensor,
     *,
     data_hypothesis: str = "RectifiedTraj",
     model_type: str = "",
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Build canonical online input/target/time tensors by hypothesis."""
+) -> dict:
+    """
+    Purpose:
+        Build hypothesis-specific online model inputs, targets, and times.
+    Parameters:
+        x_t_raw (torch.Tensor), shape (B, K, >=2), stored RF interpolants.
+        v_raw (torch.Tensor), shape (B, K, >=2), stored X1-minus-X0 flow.
+        t_raw (torch.Tensor), shape (B, 1), stored interpolation times.
+        data_hypothesis (str), canonical or aliased learned-model family.
+        model_type (str), architecture token used by the causal MLP contract.
+    Return Dict:
+        "error_code" (int): 0 after successful tensor construction.
+        "model_input" (torch.Tensor): shape (B, K, 2), hypothesis input.
+        "target" (torch.Tensor): shape (B, K, 2), sequence target before
+            optional newest-point selection.
+        "time" (torch.Tensor): shape (B, 1), model conditioning time.
+    Usage:
+        Online train and evaluation window builders call this function before
+        sub-window selection and local coordinate rebasing.
+    TODO:
+        1) Normalize and validate the hypothesis/model contract.
+        2) Reconstruct regression endpoints when required.
+        3) Build the hypothesis-specific target.
+        4) Return the named tensor packet.
+    """
+
+    # 1. Normalize And Validate Hypothesis/Model Contract
     data_hypothesis = _normalize_data_hypothesis(data_hypothesis)
     newest_residual_target = is_causal_mlp_model_type(model_type)
     if newest_residual_target and data_hypothesis != "DirectReg":
         raise ValueError("model_type=causal_mlp requires data_hypothesis=DirectReg.")
 
-    if data_hypothesis == "DirectReg":
+    # 2. Reconstruct Regression Endpoints
+    if data_hypothesis in {"DirectReg", "ResidualReg"}:
         t_view = t_raw.reshape(-1, 1, 1).to(dtype=x_t_raw.dtype)
         x0 = x_t_raw[:, :, :2] - v_raw[:, :, :2] * t_view
         x1 = x_t_raw[:, :, :2] + v_raw[:, :, :2] * (1.0 - t_view)
         t_const = torch.ones((t_raw.shape[0], 1), dtype=t_raw.dtype, device=t_raw.device)
-        target = x0 - x1 if newest_residual_target else x0
-        return x1, target, t_const
 
-    return x_t_raw, v_raw, t_raw
+        # 3. Build Regression Target
+        if data_hypothesis == "ResidualReg":
+            target = -v_raw[:, :, :2]
+        elif newest_residual_target:
+            target = x0 - x1
+        else:
+            target = x0
+
+        # 4. Return Regression Tensor Packet
+        return {
+            "error_code": 0,
+            "model_input": x1,
+            "target": target,
+            "time": t_const,
+        }
+
+    # 4. Return Rectified-Flow Tensor Packet
+    return {
+        "error_code": 0,
+        "model_input": x_t_raw,
+        "target": v_raw,
+        "time": t_raw,
+    }
 
 
 def build_online_train_triplets(
@@ -144,13 +224,16 @@ def build_online_train_triplets(
     model_type: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Randomly sub-dice stored chunks into online training windows."""
-    x_t_raw, v_raw, t_raw = _build_online_base_tensors(
+    base_packet = _build_online_base_tensor_packet(
         x_t_raw,
         v_raw,
         t_raw,
         data_hypothesis=data_hypothesis,
         model_type=model_type,
     )
+    x_t_raw = base_packet["model_input"]
+    v_raw = base_packet["target"]
+    t_raw = base_packet["time"]
     n_rows = int(x_t_raw.shape[0])
     raw_k = int(x_t_raw.shape[1])
     if target_k > raw_k:
@@ -201,13 +284,16 @@ def build_online_eval_triplets(
     model_type: str = "",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Deterministically extract tail windows for online validation."""
-    x_t_raw, v_raw, t_raw = _build_online_base_tensors(
+    base_packet = _build_online_base_tensor_packet(
         x_t_raw,
         v_raw,
         t_raw,
         data_hypothesis=data_hypothesis,
         model_type=model_type,
     )
+    x_t_raw = base_packet["model_input"]
+    v_raw = base_packet["target"]
+    t_raw = base_packet["time"]
     n_rows = int(x_t_raw.shape[0])
     raw_k = int(x_t_raw.shape[1])
     if target_k > raw_k:
@@ -280,6 +366,16 @@ class DataLoader:
             raise ValueError("model_type=causal_mlp requires prediction_mode=online.")
         if is_causal_mlp_model_type(self.model_type) and self.data_hypothesis != "DirectReg":
             raise ValueError("model_type=causal_mlp requires data_hypothesis=DirectReg.")
+        if self.data_hypothesis == "ResidualReg" and self.prediction_mode != "online":
+            raise ValueError("data_hypothesis=ResidualReg requires prediction_mode=online.")
+        model_type_packet = build_hybrid_online_model_type_packet(self.model_type)
+        if (
+            self.data_hypothesis == "ResidualReg"
+            and not model_type_packet["is_hybrid_online"]
+        ):
+            raise ValueError(
+                "data_hypothesis=ResidualReg requires model_type=hybrid_online."
+            )
 
         self.file_list = sorted(glob.glob(str(Path(self.data_dir) / self.file_pattern)))
         if not self.file_list:
@@ -376,6 +472,7 @@ class DataLoader:
         # Hypothesis branch:
         #   RectifiedTraj: (X_t, V, t)
         #   DirectReg: (X1, X0, t=1)
+        #   ResidualReg: online-only; rejected before this offline branch.
         # ------------------------------------------------------------
         if self.data_hypothesis == "DirectReg":
             t_view = t.reshape(-1, 1, 1).to(dtype=x_t.dtype)

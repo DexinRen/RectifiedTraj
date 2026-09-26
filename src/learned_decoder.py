@@ -1,7 +1,7 @@
 """
 Factory for learned denoising decoders used by the benchmark pipeline.
 
-RectifiedTraj and DirectReg use encoder_decoder.EncoderDecoder.
+RectifiedTraj, DirectReg, and ResidualReg use encoder_decoder.EncoderDecoder.
 Diffusion checkpoints use the diffusion baseline decoder with the same public
 methods.
 """
@@ -23,9 +23,12 @@ def _normalize_data_hypothesis(raw, default: str = "RectifiedTraj") -> str:
         return "RectifiedTraj"
     if token in {
         "dr", "directreg", "direct_reg", "direct_regression",
-        "rr", "residual", "residualreg", "residual_reg", "residual_regression",
     }:
         return "DirectReg"
+    if token in {
+        "rr", "residual", "residualreg", "residual_reg", "residual_regression",
+    }:
+        return "ResidualReg"
     if token in {"diffusion", "ddpm", "diffusion_baseline"}:
         return "Diffusion"
     text = str(raw).strip() if raw is not None else ""

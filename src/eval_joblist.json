@@ -16,34 +16,34 @@
   },
   "M": 200,
   "N": 5000,
-  "model_groups": [],
-  "baseline": {
-    "models": [
-      "valhalla_meili"
-    ],
-    "options": {
-      "valhalla_meili": {
-        "profiles": {
-          "BlogWatcher": {
-            "map_id": "BlogWatcher",
-            "source": "japan",
-            "costing": "auto",
-            "port": 8004
-          }
-        }
-      }
+  "model_groups": [
+    {
+      "model_root": "./bin/model/ResidualReg_online",
+      "models": [
+        "hybrid_online_1M_20260925_184411"
+      ],
+      "Q1": [
+        0
+      ],
+      "Q2": [
+        0
+      ],
+      "data_hypothesis": "ResidualReg"
     }
+  ],
+  "baseline": {
+    "models": []
   },
   "runtime": {
-    "device": "cpu",
+    "device": "cuda",
     "strict_init": true,
     "traj_parallel": 1,
     "cpu_shrink": false
   },
-  "run_baseline": true,
-  "baseline_progress": true,
+  "run_baseline": false,
+  "baseline_progress": false,
   "brief_summary": true,
   "brief_visualizer": false,
   "log_level": "INFO",
-  "notes": "Valhalla Meili BlogWatcher native radius-based accuracy evaluation. Runs only BlogWatcher_traj_native_200_5000 with the full M=200 and N=5000 test setting; unmatched points retain their raw coordinates."
+  "notes": "ResidualReg-Hybrid BlogWatcher uncertainty evaluation over 200 trajectories and up to 5000 points per trajectory."
 }

@@ -47,7 +47,7 @@ def _family_code(model_tag: str) -> str:
     if token.startswith("directreg"):
         return "DR"
     if token.startswith("residualreg"):
-        return "DR"
+        return "RR"
     if token.startswith("baseline"):
         return "BL"
     parts = [p for p in re.split(r"[^A-Za-z0-9]+", token) if p]

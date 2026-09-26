@@ -48,6 +48,7 @@ Current tracked model roots:
 
 Use `data_hypothesis: "RectifiedTraj"` for `RectifiedTraj_online` models and
 `data_hypothesis: "DirectReg"` for `DirectReg_online` models. Use
+`data_hypothesis: "ResidualReg"` for `ResidualReg_online` models and
 `data_hypothesis: "Diffusion"` for `Diffusion_online` models.
 
 ## Evaluation
@@ -85,7 +86,8 @@ Top-level fields used by the current runner:
   - `model_root`: folder containing model run directories.
   - `models`: model run names. Omit or set to `null` to discover all models in
     the root.
-  - `data_hypothesis`: `RectifiedTraj`, `DirectReg`, or `Diffusion`.
+  - `data_hypothesis`: `RectifiedTraj`, `DirectReg`, `ResidualReg`, or
+    `Diffusion`.
   - `Q1`, `Q2`: byte settings for the evaluation grid.
   - `denoise_steps`: optional positive integer or list of integers. Omit for
     the default single-step behavior.
@@ -374,8 +376,15 @@ python src/theta_train.py
 ```
 
 `src/theta_train.py` reads `src/config.json` for new runs. It is currently
-configured for the causal DirectReg MLP; the reusable copy is
-`src/baseline/models/mlp/config_causal_mlp_online_1m.json`.
+configured for the online hybrid ResidualReg ablation. ResidualReg feeds the
+noisy trajectory `X1`, supervises the full correction sequence `X0 - X1`, and
+decodes with `X1 + predicted_residual`. It uses the same causal hybrid
+CNN-Transformer widths and layer counts as online RectifiedTraj but removes
+time embedding and time conditioning entirely. The reusable
+causal DirectReg MLP config remains at
+`src/baseline/models/mlp/config_causal_mlp_online_1m.json`. A reusable copy of
+the hybrid ResidualReg config is at
+`src/baseline/models/residual_regression/config_hybrid_online_1m.json`.
 Model artifacts are written under the configured `model_root`, with each run
 containing:
 
